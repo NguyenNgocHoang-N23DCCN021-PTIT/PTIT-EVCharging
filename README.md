@@ -39,7 +39,9 @@ Dự án Backend xây dựng nền tảng quản lý trạm sạc xe điện đa
 ```powershell
 dotnet run --project src/AppHost/AppHost.csproj
 ```
-Mở đường dẫn **Aspire Dashboard** hiển thị trên terminal để theo dõi trạng thái, Structured Logs, Distributed Traces và lấy cổng chạy của `api-gateway` (ví dụ `http://localhost:5090`).
+Mở đường dẫn **Aspire Dashboard** hiển thị trên terminal để theo dõi trạng thái, Structured Logs, Distributed Traces và truy cập **Trang Tra Cứu API Hợp Nhất (Unified Swagger Portal)** ngay tại `api-gateway`:
+- `http://localhost:5090/swagger` (hoặc `https://localhost:7101/swagger`)
+- Cho phép chọn lần lượt cả 7 Microservices từ menu thả xuống, bấm **Authorize** một lần để lưu JWT Token và thử trực tiếp toàn bộ API xuyên qua lớp bảo mật RBAC của Gateway.
 
 ### Chạy bộ kiểm thử tự động (xUnit)
 ```powershell

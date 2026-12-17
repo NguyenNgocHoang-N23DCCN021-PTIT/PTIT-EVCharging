@@ -10,6 +10,8 @@
     <PackageReference Include="Microsoft.Extensions.ServiceDiscovery.Yarp" />
     <!-- Thư viện giải mã và xác thực JWT Token tại tầng biên (API Gateway) -->
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" />
+    <!-- Thư viện hiển thị trang Swagger UI hợp nhất (Unified API Portal) -->
+    <PackageReference Include="Swashbuckle.AspNetCore" />
   </ItemGroup>
 
   <PropertyGroup>

@@ -4,6 +4,7 @@ using EventBusRabbitMQ;
 using MassTransit;
 using Microsoft.Extensions.Caching.Distributed;
 using Microsoft.Extensions.Options;
+using Microsoft.OpenApi.Models;
 using SessionManagement.API.Hubs;
 using SessionManagement.API.Options;
 using SessionManagement.API.Workers;
@@ -19,7 +20,19 @@ builder.Services.Configure<SimulationOptions>(
     builder.Configuration.GetSection(SimulationOptions.SectionName));
 
 builder.Services.AddEndpointsApiExplorer();
-builder.Services.AddSwaggerGen();
+builder.Services.AddSwaggerGen(options =>
+{
+    options.SwaggerDoc("v1", new OpenApiInfo { Title = "EV Charging - SessionManagement.API", Version = "v1" });
+    options.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+    {
+        Name = "Authorization", Type = SecuritySchemeType.Http, Scheme = "bearer", BearerFormat = "JWT",
+        In = ParameterLocation.Header, Description = "Nhập chuỗi JWT Token (Driver hoặc Admin)."
+    });
+    options.AddSecurityRequirement(new OpenApiSecurityRequirement
+    {
+        { new OpenApiSecurityScheme { Reference = new OpenApiReference { Type = ReferenceType.SecurityScheme, Id = "Bearer" } }, Array.Empty<string>() }
+    });
+});
 
 // 3. Kết nối Redis In-Memory để đọc/ghi trạng thái phiên sạc với độ trễ cực thấp
 builder.AddRedisDistributedCache("redis-cache");

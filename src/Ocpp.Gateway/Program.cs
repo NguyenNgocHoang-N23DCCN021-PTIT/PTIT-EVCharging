@@ -3,6 +3,7 @@ using System.Text;
 using EventBus.Abstractions;
 using EventBusRabbitMQ;
 using MassTransit;
+using Microsoft.OpenApi.Models;
 using Ocpp.Gateway.Consumers;
 using Ocpp.Gateway.Services;
 using SharedKernel.Events;
@@ -31,7 +32,19 @@ builder.Services.AddMassTransit(x =>
 builder.Services.AddScoped<IEventBus, RabbitMQEventBus>();
 
 builder.Services.AddEndpointsApiExplorer();
-builder.Services.AddSwaggerGen();
+builder.Services.AddSwaggerGen(options =>
+{
+    options.SwaggerDoc("v1", new OpenApiInfo { Title = "EV Charging - Ocpp.Gateway", Version = "v1" });
+    options.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+    {
+        Name = "Authorization", Type = SecuritySchemeType.Http, Scheme = "bearer", BearerFormat = "JWT",
+        In = ParameterLocation.Header, Description = "Nhập chuỗi JWT Token vai trò Admin."
+    });
+    options.AddSecurityRequirement(new OpenApiSecurityRequirement
+    {
+        { new OpenApiSecurityScheme { Reference = new OpenApiReference { Type = ReferenceType.SecurityScheme, Id = "Bearer" } }, Array.Empty<string>() }
+    });
+});
 
 var app = builder.Build();
 

@@ -2,8 +2,10 @@ using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using System.Text;
 using System.Threading.RateLimiting;
+using ApiGateway.Options;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
 using Yarp.ReverseProxy.Transforms;
 
@@ -11,6 +13,10 @@ var builder = WebApplication.CreateBuilder(args);
 
 // 1. Nhúng cấu hình mặc định SOA của Aspire (OpenTelemetry, HealthChecks, ProblemDetails, CorrelationId)
 builder.AddServiceDefaults();
+
+// Nạp cấu hình danh sách Swagger của các Microservice cho Unified API Portal
+builder.Services.Configure<SwaggerPortalOptions>(
+    builder.Configuration.GetSection(SwaggerPortalOptions.SectionName));
 
 // 2. CẤU HÌNH XÁC THỰC JWT BEARER TẠI CỔNG BIÊN (EDGE AUTHENTICATION)
 // Đọc khóa bí mật và thông số phát hành từ appsettings.json / biến môi trường (Tuân thủ No hardcoding)
@@ -154,6 +160,28 @@ var app = builder.Build();
 // 7. THỨ TỰ PIPELINE MIDDLEWARE CHUẨN ASP.NET CORE
 // HealthChecks (/health, /alive), CorrelationId và ProblemDetails Exception Handler
 app.MapDefaultEndpoints();
+
+// Bật trang Swagger UI hợp nhất (Unified API Portal) cho toàn bộ Microservices ở môi trường Development
+if (app.Environment.IsDevelopment())
+{
+    var swaggerPortal = app.Services.GetRequiredService<IOptions<SwaggerPortalOptions>>().Value;
+    app.UseSwaggerUI(options =>
+    {
+        options.RoutePrefix = "swagger";
+        options.DocumentTitle = swaggerPortal.DocumentTitle;
+        // Giữ nguyên JWT Token khi người dùng chuyển đổi giữa các Microservice trong dropdown
+        options.EnablePersistAuthorization();
+        options.DisplayRequestDuration();
+
+        foreach (var service in swaggerPortal.Services)
+        {
+            options.SwaggerEndpoint(service.Url, service.Name);
+        }
+    });
+
+    // Tự động chuyển hướng đường dẫn gốc "/" vào trang tra cứu API "/swagger"
+    app.MapGet("/", () => Results.Redirect("/swagger")).ExcludeFromDescription();
+}
 
 // Bật CORS trước Authentication/RateLimiter
 app.UseCors();
