@@ -5,10 +5,12 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- YARP Reverse Proxy và bộ phân giải địa chỉ Service Discovery của Aspire -->
     <PackageReference Include="Yarp.ReverseProxy" />
     <PackageReference Include="Microsoft.Extensions.ServiceDiscovery.Yarp" />
+    <!-- Thư viện giải mã và xác thực JWT Token tại tầng biên (API Gateway) -->
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" />
   </ItemGroup>
-
 
   <PropertyGroup>
     <TargetFramework>net8.0</TargetFramework>

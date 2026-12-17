@@ -1,50 +1,90 @@
-// Nhúng namespace của Database (Infrastructure) và Các Model (Domain)
 using Billing.API.Infrastructure;
 using Billing.API.Models;
+using Billing.API.Options;
 using MassTransit;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using SharedKernel.Events;
 
-// Khai báo hộ khẩu Application
 namespace Billing.API.Consumers;
 
+/// <summary>
+/// Consumer lắng nghe SessionEndedEvent từ SessionManagement.API qua RabbitMQ.
+/// Thực hiện lập hóa đơn theo đơn giá cấu hình, trừ tiền trong Ví điện tử và phát sự kiện kết quả thanh toán.
+/// </summary>
 public class SessionEndedEventConsumer : IConsumer<SessionEndedEvent>
 {
     private readonly BillingDbContext _dbContext;
+    private readonly IOptions<BillingOptions> _options;
+    private readonly ILogger<SessionEndedEventConsumer> _logger;
 
-    public SessionEndedEventConsumer(BillingDbContext dbContext)
+    public SessionEndedEventConsumer(
+        BillingDbContext dbContext,
+        IOptions<BillingOptions> options,
+        ILogger<SessionEndedEventConsumer> logger)
     {
         _dbContext = dbContext;
+        _options = options;
+        _logger = logger;
     }
 
     public async Task Consume(ConsumeContext<SessionEndedEvent> context)
     {
         var message = context.Message;
-        decimal pricePerMinute = 5000m; // 5k VNĐ / 1 phút
+        var billingConfig = _options.Value;
+        var walletOwnerId = string.IsNullOrWhiteSpace(message.UserId) ? message.ChargerId : message.UserId;
 
-        // 1. TÍNH TIỀN & LẬP HÓA ĐƠN
-        var invoice = new Invoice(message.ChargerId, message.DurationMinutes, pricePerMinute);
+        // 1. Lập hóa đơn theo đơn giá và mức phí tối thiểu nạp từ appsettings.json (No Hardcoding)
+        var invoice = new Invoice(
+            message.ChargerId,
+            message.DurationMinutes,
+            billingConfig.PricePerMinute,
+            walletOwnerId,
+            message.EnergyKWh,
+            billingConfig.MinimumChargeAmount);
+
         _dbContext.Invoices.Add(invoice);
 
-        // 2. TÌM VÍ ĐIỆN TỬ & TRỪ TIỀN
-        var wallet = await _dbContext.Wallets.FirstOrDefaultAsync(w => w.UserId == message.ChargerId);
-        
+        // 2. Tìm Ví điện tử của tài xế; nếu chưa có thì cấp phát ví khuyến mãi khởi nghiệp theo cấu hình
+        var wallet = await _dbContext.Wallets.FirstOrDefaultAsync(w => w.UserId == walletOwnerId);
         if (wallet == null)
         {
-            // Khuyến mãi khởi nghiệp cho khách hàng mới
-            wallet = new Wallet(message.ChargerId, 500000m);
+            wallet = new Wallet(walletOwnerId, billingConfig.InitialPromoBalance);
             _dbContext.Wallets.Add(wallet);
         }
 
-        // Gọi hàm trừ tiền trong Model (DDD)
-        wallet.Deduct(invoice.TotalAmount);
+        // 3. Thử trừ tiền trong Ví (xử lý lỗi nhẹ nhàng nếu không đủ số dư để không làm treo Queue RabbitMQ)
+        if (wallet.TryDeduct(invoice.TotalAmount))
+        {
+            invoice.MarkAsPaid();
+            await _dbContext.SaveChangesAsync();
 
-        // 3. CHỐT SỔ TẤT CẢ GIAO DỊCH VÀO DATABASE
-        await _dbContext.SaveChangesAsync();
-        // [MỚI THÊM] 4. NÉM SỰ KIỆN THANH TOÁN HOÀN TẤT LÊN BẢNG THÔNG BÁO RABBITMQ
-        var toGiay = new PaymentCompletedEvent(message.ChargerId, invoice.TotalAmount);
-        await context.Publish(toGiay);
+            // Phát sự kiện thanh toán thành công sang Notification.API
+            await context.Publish(new PaymentCompletedEvent(
+                message.ChargerId,
+                invoice.TotalAmount,
+                walletOwnerId,
+                wallet.Balance));
 
-        Console.WriteLine($"[BILLING] Trạm {message.ChargerId}: Hóa đơn {invoice.TotalAmount:C}. Số dư ví còn lại: {wallet.Balance:C}");
+            _logger.LogInformation(
+                "[BILLING] Thanh toán thành công | Trụ {ChargerId} | User {UserId} | Hóa đơn: {Amount:N0} VNĐ | Số dư còn lại: {Balance:N0} VNĐ",
+                message.ChargerId, walletOwnerId, invoice.TotalAmount, wallet.Balance);
+        }
+        else
+        {
+            invoice.MarkAsUnpaid();
+            await _dbContext.SaveChangesAsync();
+
+            var reason = $"Số dư hiện tại ({wallet.Balance:N0} VNĐ) không đủ để thanh toán hóa đơn {invoice.TotalAmount:N0} VNĐ.";
+            await context.Publish(new PaymentFailedEvent(
+                message.ChargerId,
+                walletOwnerId,
+                invoice.TotalAmount,
+                reason));
+
+            _logger.LogWarning(
+                "[BILLING] Thanh toán thất bại | Trụ {ChargerId} | User {UserId} | Lý do: {Reason}",
+                message.ChargerId, walletOwnerId, reason);
+        }
     }
 }

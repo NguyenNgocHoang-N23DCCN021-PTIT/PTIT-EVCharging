@@ -19,6 +19,8 @@
   <ItemGroup>
     <ProjectReference Include="..\BuildingBlocks\SharedKernel\SharedKernel.csproj" />
     <ProjectReference Include="..\BuildingBlocks\EventBusRabbitMQ\EventBusRabbitMQ.csproj" />
+    <!-- Bổ sung ServiceDefaults để tích hợp OpenTelemetry, HealthChecks và CorrelationId -->
+    <ProjectReference Include="..\ServiceDefaults\ServiceDefaults.csproj" />
   </ItemGroup>
 
 </Project>

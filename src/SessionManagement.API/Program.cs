@@ -1,39 +1,48 @@
-using Microsoft.Extensions.Caching.Distributed;
+using System.Text.Json;
 using EventBus.Abstractions;
 using EventBusRabbitMQ;
 using MassTransit;
-using SharedKernel.Events;
+using Microsoft.Extensions.Caching.Distributed;
+using Microsoft.Extensions.Options;
 using SessionManagement.API.Hubs;
+using SessionManagement.API.Options;
 using SessionManagement.API.Workers;
-
+using SharedKernel.Events;
 
 var builder = WebApplication.CreateBuilder(args);
-// Bật bộ phát sóng OpenTelemetry để báo cáo cho Aspire Dashboard
+
+// 1. Tích hợp chuẩn SOA (OpenTelemetry, HealthChecks, ProblemDetails, CorrelationId)
 builder.AddServiceDefaults();
-// Khởi tạo Swagger để có giao diện kiểm thử API
+
+// 2. Nạp cấu hình giả lập sạc từ appsettings.json (No Hardcoding)
+builder.Services.Configure<SimulationOptions>(
+    builder.Configuration.GetSection(SimulationOptions.SectionName));
+
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
-// CẤU HÌNH HẠ TẦNG (INFRASTRUCTURE)
-// Yêu cầu ASP.NET Core kết nối tới server Redis có tên "redis-cache" do AppHost cung cấp
+// 3. Kết nối Redis In-Memory để đọc/ghi trạng thái phiên sạc với độ trễ cực thấp
 builder.AddRedisDistributedCache("redis-cache");
 
-// Cấu hình sẵn hệ thống phát sự kiện MassTransit/RabbitMQ chuẩn bị cho Task 5.2
+// 4. Cấu hình MassTransit/RabbitMQ để phát sự kiện SessionStartedEvent & SessionEndedEvent
 builder.Services.AddMassTransit(x =>
 {
     x.UsingRabbitMq((context, cfg) =>
     {
-        cfg.Host(builder.Configuration.GetConnectionString("rabbitmq-bus"));
+        var rabbitConn = builder.Configuration.GetConnectionString("rabbitmq-bus");
+        if (!string.IsNullOrWhiteSpace(rabbitConn))
+            cfg.Host(rabbitConn);
     });
 });
 builder.Services.AddScoped<IEventBus, RabbitMQEventBus>();
-// Đăng ký dịch vụ SignalR vào hệ thống DI Container để máy chủ sẵn sàng xử lý các kết nối WebSocket
-builder.Services.AddSignalR();
 
-// Đăng ký Background Worker để ASP.NET Core tự động kích hoạt tiến trình ngầm giả lập gửi số đo sạc
+// 5. Đăng ký SignalR Hub và Background Worker đẩy dữ liệu Real-time
+builder.Services.AddSignalR();
 builder.Services.AddHostedService<ChargingSimulationWorker>();
 
 var app = builder.Build();
+
+app.MapDefaultEndpoints();
 
 if (app.Environment.IsDevelopment())
 {
@@ -41,61 +50,141 @@ if (app.Environment.IsDevelopment())
     app.UseSwaggerUI();
 }
 
-// ENDPOINT 1: BẮT ĐẦU PHIÊN SẠC
-app.MapPost("/api/sessions/start", async (string chargerId, IDistributedCache cache) =>
+// ==========================================
+// CÁC RESTful ENDPOINT QUẢN LÝ PHIÊN SẠC (/api/sessions)
+// ==========================================
+
+// 1. BẮT ĐẦU PHIÊN SẠC (POST /api/sessions/start)
+app.MapPost("/api/sessions/start", async (
+    string chargerId,
+    string? userId,
+    HttpContext httpContext,
+    IDistributedCache cache,
+    IEventBus eventBus,
+    IOptions<SimulationOptions> simOptions) =>
 {
-    // Sử dụng UTC để chuẩn hóa thời gian trên toàn cầu, tránh lỗi lệch múi giờ
+    if (string.IsNullOrWhiteSpace(chargerId))
+    {
+        return Results.BadRequest(new { Message = "Mã trụ sạc (chargerId) không được để trống." });
+    }
+
+    var cacheKey = $"Session_{chargerId}";
+    var existing = await cache.GetStringAsync(cacheKey);
+    if (!string.IsNullOrEmpty(existing))
+    {
+        return Results.Conflict(new { Message = $"Trụ sạc '{chargerId}' hiện đang có phiên sạc đang hoạt động!" });
+    }
+
+    // Ưu tiên lấy UserId đã được API Gateway xác thực từ JWT (Header X-User-Id), sau đó tới tham số query, cuối cùng là chargerId
+    var resolvedUserId = httpContext.Request.Headers["X-User-Id"].FirstOrDefault()
+                         ?? (string.IsNullOrWhiteSpace(userId) ? chargerId : userId.Trim());
+
     var startTime = DateTime.UtcNow;
-    
-    // Lưu trạng thái vào Redis RAM. 
-    // - Cấu trúc Key: Gắn tiền tố "Session_" + ID trạm để tránh xung đột dữ liệu (Colission).
-    // - Cấu trúc Value: Định dạng ISO 8601 (ToString("O")) để bảo toàn độ chính xác của DateTime khi ép sang chuỗi.
-    await cache.SetStringAsync($"Session_{chargerId}", startTime.ToString("O"));
-    
-    return Results.Ok(new { ChargerId = chargerId, StartTime = startTime, Message = "Đã bắt đầu bơm điện!" });
+    var sessionState = new ActiveSessionState(chargerId, resolvedUserId, startTime, simOptions.Value.EstimatedPowerKw);
+
+    // Lưu trạng thái JSON vào Redis kèm thời gian hết hạn trượt tối đa 24 giờ tránh rò rỉ bộ nhớ
+    await cache.SetStringAsync(
+        cacheKey,
+        JsonSerializer.Serialize(sessionState),
+        new DistributedCacheEntryOptions { AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(24) });
+
+    // Phát sự kiện bất đồng bộ sang DeviceManagement (đổi trạng thái Charging) & SmartCharging (cân bằng tải)
+    await eventBus.PublishAsync(new SessionStartedEvent(chargerId, resolvedUserId, startTime));
+
+    return Results.Ok(new
+    {
+        ChargerId = chargerId,
+        UserId = resolvedUserId,
+        StartTime = startTime,
+        Message = "Đã bắt đầu bơm điện và đồng bộ sự kiện lên hệ thống!"
+    });
 })
 .WithName("StartSession")
 .WithOpenApi();
 
-// ENDPOINT 2: KẾT THÚC PHIÊN SẠC
-app.MapPost("/api/sessions/stop", async (string chargerId, IDistributedCache cache, IEventBus eventBus) =>
+// 2. XEM TRẠNG THÁI PHIÊN SẠC ĐANG CHẠY (GET /api/sessions/{chargerId})
+app.MapGet("/api/sessions/{chargerId}", async (string chargerId, IDistributedCache cache, IOptions<SimulationOptions> simOptions) =>
 {
-    // Đọc thời điểm bắt đầu sạc trực tiếp từ Redis bằng Key tương ứng
-    var startTimeString = await cache.GetStringAsync($"Session_{chargerId}");
-    
-    // Bắt lỗi: Nếu không có dữ liệu nghĩa là trạm gửi tín hiệu Stop ảo hoặc Redis đã bị rớt mạng/mất dữ liệu
-    if (string.IsNullOrEmpty(startTimeString))
+    var raw = await cache.GetStringAsync($"Session_{chargerId}");
+    if (string.IsNullOrEmpty(raw))
     {
-        return Results.BadRequest("Lỗi: Không tìm thấy phiên sạc nào đang chạy cho trạm này!");
+        return Results.NotFound(new { Message = $"Không có phiên sạc nào đang chạy tại trụ '{chargerId}'." });
     }
 
-    // Tính toán thời lượng sạc (tính bằng phút) để phục vụ cho việc tính tiền sau này
-    var startTime = DateTime.Parse(startTimeString).ToUniversalTime();
+    var session = ParseSessionState(chargerId, raw, simOptions.Value.EstimatedPowerKw);
+    var elapsedMinutes = Math.Round((DateTime.UtcNow - session.StartTimeUtc).TotalMinutes, 2);
+    var estimatedKWh = Math.Round((elapsedMinutes / 60.0) * session.EstimatedPowerKw, 3);
+
+    return Results.Ok(new
+    {
+        session.ChargerId,
+        session.UserId,
+        session.StartTimeUtc,
+        ElapsedMinutes = elapsedMinutes,
+        EstimatedEnergyKWh = estimatedKWh,
+        Status = "Charging"
+    });
+})
+.WithName("GetActiveSession")
+.WithOpenApi();
+
+// 3. KẾT THÚC PHIÊN SẠC (POST /api/sessions/stop)
+app.MapPost("/api/sessions/stop", async (
+    string chargerId,
+    IDistributedCache cache,
+    IEventBus eventBus,
+    IOptions<SimulationOptions> simOptions) =>
+{
+    var cacheKey = $"Session_{chargerId}";
+    var raw = await cache.GetStringAsync(cacheKey);
+
+    if (string.IsNullOrEmpty(raw))
+    {
+        return Results.BadRequest(new { Message = "Lỗi: Không tìm thấy phiên sạc nào đang chạy cho trạm này!" });
+    }
+
+    var session = ParseSessionState(chargerId, raw, simOptions.Value.EstimatedPowerKw);
     var endTime = DateTime.UtcNow;
-    var durationMinutes = (endTime - startTime).TotalMinutes;
+    var durationMinutes = Math.Max(0.01, (endTime - session.StartTimeUtc).TotalMinutes);
+    var energyKWh = Math.Round((durationMinutes / 60.0) * session.EstimatedPowerKw, 3);
 
-    // QUAN TRỌNG: Xóa Key ngay lập tức khỏi Redis để giải phóng RAM, tránh rò rỉ bộ nhớ (Memory Leak)
-    await cache.RemoveAsync($"Session_{chargerId}");
+    // Xóa Key khỏi Redis ngay lập tức để giải phóng RAM và mở khóa trụ sạc
+    await cache.RemoveAsync(cacheKey);
 
-    // GỬI SỰ KIỆN ĐỂ BỘ PHẬN TÍNH TIỀN NGHE
-    // Tạo ra đối tượng chứa dữ liệu sự kiện
-    var sessionEndedEvent = new SessionEndedEvent(chargerId, durationMinutes);
-
-    // Gửi dữ liệu này đi. 2 tham số bên trong là tên Exchange (tên nhóm) vàrouting key
+    // Phát sự kiện SessionEndedEvent mang đủ thông tin sang Billing, DeviceManagement và SmartCharging
+    var sessionEndedEvent = new SessionEndedEvent(chargerId, durationMinutes, session.UserId, energyKWh);
     await eventBus.PublishAsync(sessionEndedEvent);
 
-    // Trả về kết quả thành công cho người gọi (bộ điều khiển trạm)
-    return Results.Ok(new 
-    { 
-        ChargerId = chargerId, 
-        DurationMinutes = durationMinutes, 
-        Message = "Đã dừng sạc thành công & Gửi thông tin tính tiền xong!" 
+    return Results.Ok(new
+    {
+        ChargerId = chargerId,
+        UserId = session.UserId,
+        DurationMinutes = Math.Round(durationMinutes, 2),
+        EnergyKWh = energyKWh,
+        Message = "Đã dừng sạc thành công & Gửi thông tin tính tiền xong!"
     });
 })
 .WithName("StopSession")
 .WithOpenApi();
 
-// Mở đường dẫn Endpoint để Mobile App hoặc Web Client có thể kết nối WebSocket vào ChargingHub
+// Ánh xạ điểm kết nối SignalR WebSockets
 app.MapHub<ChargingHub>("/hubs/charging");
 
 app.Run();
+
+// Hàm hỗ trợ đọc dữ liệu Redis (tương thích cả định dạng JSON mới và chuỗi ISO 8601 cũ)
+static ActiveSessionState ParseSessionState(string chargerId, string rawValue, double defaultPowerKw)
+{
+    if (rawValue.TrimStart().StartsWith('{'))
+    {
+        var parsed = JsonSerializer.Deserialize<ActiveSessionState>(rawValue);
+        if (parsed is not null) return parsed;
+    }
+
+    var legacyStart = DateTime.Parse(rawValue).ToUniversalTime();
+    return new ActiveSessionState(chargerId, chargerId, legacyStart, defaultPowerKw);
+}
+
+public record ActiveSessionState(string ChargerId, string UserId, DateTime StartTimeUtc, double EstimatedPowerKw);
+
+public partial class Program { }

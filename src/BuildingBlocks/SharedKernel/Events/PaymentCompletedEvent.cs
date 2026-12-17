@@ -1,19 +1,33 @@
 using EventBus.Events;
+
 namespace SharedKernel.Events;
 
-// Khai báo bản ghi sự kiện Thanh toán hoàn tất
-// Sử dụng 'record' thay vì 'class' vì sự kiện là dữ liệu lịch sử (không được phép sửa đổi)
+/// <summary>
+/// Bản ghi sự kiện Thanh toán hoàn tất (Immutable Record).
+/// Luồng SOA: Billing.API -> RabbitMQ -> Notification.API (bắn Push Notification xác nhận hóa đơn).
+/// </summary>
 public record PaymentCompletedEvent : IntegrationEvent
 {
-    // Cần gửi tin nhắn cho ai?
-    public string ChargerId { get; init; }
-    
-    // Đã trừ bao nhiêu tiền?
+    // Mã trụ sạc đã thực hiện phiên sạc
+    public string ChargerId { get; init; } = string.Empty;
+
+    // Mã định danh tài xế bị trừ tiền ví
+    public string UserId { get; init; } = string.Empty;
+
+    // Số tiền đã trừ thành công (VNĐ)
     public decimal AmountDeducted { get; init; }
 
-    public PaymentCompletedEvent(string chargerId, decimal amountDeducted)
+    // Số dư còn lại trong ví sau khi thanh toán
+    public decimal RemainingBalance { get; init; }
+
+    // Constructor mặc định cho MassTransit Deserializer
+    public PaymentCompletedEvent() : base() { }
+
+    public PaymentCompletedEvent(string chargerId, decimal amountDeducted, string? userId = null, decimal remainingBalance = 0) : base()
     {
         ChargerId = chargerId;
+        UserId = string.IsNullOrWhiteSpace(userId) ? chargerId : userId;
         AmountDeducted = amountDeducted;
+        RemainingBalance = remainingBalance;
     }
 }

@@ -11,13 +11,15 @@
     <PackageReference Include="Aspire.Npgsql.EntityFrameworkCore.PostgreSQL" />
     <PackageReference Include="Microsoft.AspNetCore.OpenApi" />
     <PackageReference Include="Swashbuckle.AspNetCore" />
-    <!-- Thêm thư viện xử lý JWT Token -->
+    <!-- Thư viện xử lý xác thực JWT Token -->
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\ServiceDefaults\ServiceDefaults.csproj" />
     <ProjectReference Include="..\BuildingBlocks\SharedKernel\SharedKernel.csproj" />
+    <!-- Thêm EventBusRabbitMQ để phát sự kiện UserRegisteredEvent sang Billing & Notification -->
+    <ProjectReference Include="..\BuildingBlocks\EventBusRabbitMQ\EventBusRabbitMQ.csproj" />
   </ItemGroup>
 
 </Project>

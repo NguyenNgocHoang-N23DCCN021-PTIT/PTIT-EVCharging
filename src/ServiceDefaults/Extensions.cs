@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Logging;
@@ -10,33 +12,30 @@ using OpenTelemetry.Trace;
 
 namespace Microsoft.Extensions.Hosting;
 
-// Adds common .NET Aspire services: service discovery, resilience, health checks, and OpenTelemetry.
-// This project should be referenced by each service project in your solution.
-// To learn more about using this project, see https://aka.ms/dotnet/aspire/service-defaults
+// Adds common .NET Aspire services: service discovery, resilience, health checks, ProblemDetails, CorrelationId, and OpenTelemetry.
 public static class Extensions
 {
+    public const string CorrelationIdHeader = "X-Correlation-Id";
+
     public static IHostApplicationBuilder AddServiceDefaults(this IHostApplicationBuilder builder)
     {
         builder.ConfigureOpenTelemetry();
 
         builder.AddDefaultHealthChecks();
 
+        // Chuẩn hóa phản hồi lỗi HTTP theo chuẩn quốc tế RFC 7807 (ProblemDetails) cho mọi Microservice
+        builder.Services.AddProblemDetails();
+
         builder.Services.AddServiceDiscovery();
 
         builder.Services.ConfigureHttpClientDefaults(http =>
         {
-            // Turn on resilience by default
+            // Bật chính sách chống lỗi (Retry, Circuit Breaker, Timeout) mặc định cho mọi HttpClient
             http.AddStandardResilienceHandler();
 
-            // Turn on service discovery by default
+            // Bật phân giải địa chỉ dịch vụ tự động (Service Discovery)
             http.AddServiceDiscovery();
         });
-
-        // Uncomment the following to restrict the allowed schemes for service discovery.
-        // builder.Services.Configure<ServiceDiscoveryOptions>(options =>
-        // {
-        //     options.AllowedSchemes = ["https"];
-        // });
 
         return builder;
     }
@@ -99,20 +98,55 @@ public static class Extensions
 
     public static WebApplication MapDefaultEndpoints(this WebApplication app)
     {
-        // Adding health checks endpoints to applications in non-development environments has security implications.
-        // See https://aka.ms/dotnet/aspire/healthchecks for details before enabling these endpoints in non-development environments.
-        if (app.Environment.IsDevelopment())
-        {
-            // All health checks must pass for app to be considered ready to accept traffic after starting
-            app.MapHealthChecks("/health");
+        // Gắn Middleware tạo/truyền mã truy vết X-Correlation-Id xuyên suốt các Microservices
+        app.UseCorrelationId();
 
-            // Only health checks tagged with the "live" tag must pass for app to be considered alive
-            app.MapHealthChecks("/alive", new HealthCheckOptions
-            {
-                Predicate = r => r.Tags.Contains("live")
-            });
-        }
+        // Kích hoạt cơ chế xử lý ngoại lệ tập trung trả về định dạng RFC 7807 ProblemDetails
+        app.UseExceptionHandler();
+
+        // Health checks endpoints: /health (readiness) và /alive (liveness) phục vụ giám sát hạ tầng
+        app.MapHealthChecks("/health");
+
+        app.MapHealthChecks("/alive", new HealthCheckOptions
+        {
+            Predicate = r => r.Tags.Contains("live")
+        });
 
         return app;
+    }
+
+    /// <summary>
+    /// Middleware gắn mã tương quan (Correlation ID) cho mỗi Request nhằm truy vết xuyên suốt
+    /// từ API Gateway qua từng Microservice trong hệ thống phân tán (SOA Observability).
+    /// </summary>
+    public static IApplicationBuilder UseCorrelationId(this IApplicationBuilder app)
+    {
+        return app.Use(async (context, next) =>
+        {
+            // Lấy Correlation ID từ header request (nếu Gateway đã tạo) hoặc sinh mới bằng GUID
+            var correlationId = context.Request.Headers[CorrelationIdHeader].FirstOrDefault();
+            if (string.IsNullOrWhiteSpace(correlationId))
+            {
+                correlationId = Activity.Current?.TraceId.ToString() ?? Guid.NewGuid().ToString("N");
+                context.Request.Headers[CorrelationIdHeader] = correlationId;
+            }
+
+            // Đính kèm Correlation ID vào OpenTelemetry Activity để hiển thị trên Aspire Dashboard
+            Activity.Current?.SetTag("correlation.id", correlationId);
+
+            // Đảm bảo phản hồi HTTP luôn trả kèm X-Correlation-Id cho Client đối soát khi có sự cố
+            context.Response.OnStarting(() =>
+            {
+                context.Response.Headers[CorrelationIdHeader] = correlationId;
+                return Task.CompletedTask;
+            });
+
+            // Đưa CorrelationId vào Logging Scope để mọi dòng log sinh ra trong request này đều có mã truy vết
+            var logger = context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("CorrelationId");
+            using (logger.BeginScope(new Dictionary<string, object> { ["CorrelationId"] = correlationId }))
+            {
+                await next();
+            }
+        });
     }
 }

@@ -8,7 +8,8 @@ public abstract class Entity<TId>
 {
     // Bất kỳ Entity nào cũng bắt buộc phải có một định danh (Id)
     // protected set: Chỉ bản thân lớp này và các lớp kế thừa mới được sửa Id
-    public TId Id { get; protected set; }
+    // Gán = default! để tương thích với Nullable Reference Types của .NET 8 và EF Core materialization
+    public TId Id { get; protected set; } = default!;
 
     // Override phương thức Equals của C# để so sánh 2 Entity.
     // Nguyên lý DDD: Hai Entity là MỘT nếu chúng cùng kiểu và có chung Id.
